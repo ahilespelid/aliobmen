@@ -1,0 +1,136 @@
+name: Мобильное приложение
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+    paths: ['mobile/**', '.github/workflows/mobile.yml', '!**.md']
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Какие изменения выпускаем
+        type: choice
+        options: [patch, minor, major]
+        default: minor
+
+permissions:
+  contents: read
+
+# Сборки идут по очереди, чтобы две не получили один номер. Если коммитов несколько, соберётся последний.
+concurrency: mobile
+
+defaults:
+  run:
+    working-directory: mobile
+
+jobs:
+  check:
+    name: Проверка и номер версии
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm, cache-dependency-path: mobile/package-lock.json }
+      - run: npm ci
+      - run: npm run check
+      - run: npm test -- --ci
+      - id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: node scripts/version.js | tee -a "$GITHUB_OUTPUT"
+
+  android:
+    name: Android
+    needs: check
+    if: needs.check.outputs.version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APP_VERSION: ${{ needs.check.outputs.version }}
+      NODE_ENV: production
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm, cache-dependency-path: mobile/package-lock.json }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('mobile/package-lock.json') }}
+          restore-keys: gradle-
+      - run: npm ci --include=dev
+      - run: npx expo prebuild --platform android --no-install
+      - name: Собрать APK
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          sign=()
+          if [ -n "$KEYSTORE" ]; then
+            base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/release.jks"
+            sign=(-Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.jks" -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD"
+                  -Pandroid.injected.signing.key.alias="$KEY_ALIAS" -Pandroid.injected.signing.key.password="$KEYSTORE_PASSWORD")
+          else
+            echo "::notice::Своего ключа подписи нет, APK подписан тестовым. Для Google Play нужен свой, см. mobile/README.md"
+          fi
+          cd android
+          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=armeabi-v7a,arm64-v8a "${sign[@]}"
+          mkdir -p ../out
+          cp app/build/outputs/apk/release/app-release.apk "../out/aliobmen-$APP_VERSION.apk"
+      - uses: actions/upload-artifact@v7
+        with: { name: android, path: mobile/out, retention-days: 3, if-no-files-found: error }
+
+  ios:
+    name: iPhone
+    needs: check
+    if: needs.check.outputs.version
+    # Expo SDK 58 рассчитан на iOS 27 SDK, а в macos-latest ещё Xcode 26.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      APP_VERSION: ${{ needs.check.outputs.version }}
+      NODE_ENV: production
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm, cache-dependency-path: mobile/package-lock.json }
+      - run: npm ci --include=dev
+      - run: npx expo prebuild --platform ios
+      - name: Собрать IPA без подписи
+        run: |
+          set -o pipefail
+          xcodebuild -workspace ios/Aliobmen.xcworkspace -scheme Aliobmen -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/xcode.log" 2>&1 \
+            || { grep -E 'error:|FAILED' "$RUNNER_TEMP/xcode.log" | head -40; tail -40 "$RUNNER_TEMP/xcode.log"; exit 1; }
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/Aliobmen.app out/Payload/
+          cd out && zip -qry "aliobmen-$APP_VERSION-unsigned.ipa" Payload && rm -r Payload
+      - uses: actions/upload-artifact@v7
+        with: { name: ios, path: mobile/out, retention-days: 3, if-no-files-found: error }
+
+  release:
+    name: Тег и выпуск
+    needs: [check, android, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: out, merge-multiple: true }
+      # Тег ставится только после обеих удачных сборок, на тот же коммит.
+      - run: gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Aliobmen $VERSION" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
